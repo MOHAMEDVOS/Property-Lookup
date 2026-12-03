@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Property Lookup",
-  "version": "0.1.8",
+  "version": "0.2.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqJCD5yJx2QtiuvmKflQWb3PAOo9ATQ+bBGsYdGMV0KVp7sPG/70+36J3nzJEYBA0TmmCvYqcU90e5nKi24IS6OWSV1WIbbXfKhYggS7P3DGWiPIvNVFGMc7HOMq+d9ge67qk3Zk9yCGSr6KcXBjZGGT1WaFJNmA43nFWsRvmk5we1J/wU7F0zbxFgcV0Gg76l5wQ47E+KEXS41U8yRl8Qxo4igZegSVkv56yv5VoeEAJD9GxY6MlSqQMht9rmjJ5XETFZUgdXFSdayu81N3rYiFWrs9yMQpvXBQAsxfYOW7zIHDZr090cY2Fgjn4OKUgw/+rm6XLtWz90tlvYr8T9QIDAQAB",
   "description": "Paste an address, get price, beds, baths and links from Zillow and Redfin.",
   "action": {
     "default_title": "Property Lookup",
@@ -16,6 +17,8 @@
     "service_worker": "background.js"
   },
   "permissions": [
+    "alarms",
+    "nativeMessaging",
     "scripting",
     "sidePanel",
     "storage",

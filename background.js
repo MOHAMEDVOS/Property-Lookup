@@ -1,9 +1,4 @@
-const slug = (a) => a.trim().replace(/[,#]/g, '').replace(/\s+/g, '-');
-
-const SITES = {
-  zillow: (a) => `https://www.zillow.com/homes/${slug(a)}_rb/`,
-  redfin: () => 'https://www.redfin.com/robots.txt', // tiny page: the address lookup runs from here, no heavy homepage load
-};
+importScripts('config.js', 'sites.js');
 
 function waitForLoad(tabId) {
   return new Promise((resolve) => {
@@ -14,7 +9,6 @@ function waitForLoad(tabId) {
   });
 }
 
-// Nothing usable yet: no match, or a listing page with neither price.
 const needsRetry = (res) => res?.noMatch || (res && !res.follow && !res.blocked && !res.estimate && !res.listPrice);
 
 async function extract(tabId, site, address) {
@@ -27,14 +21,17 @@ async function extract(tabId, site, address) {
   return result;
 }
 
+const humanCheckTabs = {};
+
 async function lookupSite(site, address, windowId) {
-  const startUrl = SITES[site](address);
+  const startUrl = SITES[site].start(address);
+  if (humanCheckTabs[site]) chrome.tabs.remove(humanCheckTabs[site]).catch(() => {});
   const tab = await chrome.tabs.create({ url: startUrl, active: false, windowId });
   try {
     await waitForLoad(tab.id);
     for (let hop = 0; hop < 3; hop++) {
       let res = await extract(tab.id, site, address);
-      // Slow PCs load the page data late: keep checking (up to 15s) and stop the moment a result shows up.
+      // Slow PCs load the page data late.
       for (const end = Date.now() + 15000; needsRetry(res) && Date.now() < end;) {
         await new Promise((r) => setTimeout(r, 500));
         res = await extract(tab.id, site, address);
@@ -46,7 +43,8 @@ async function lookupSite(site, address, windowId) {
       }
       const { url } = await chrome.tabs.get(tab.id);
       if (res?.blocked) {
-        // Leave the tab open and bring its window forward so the user can pass the site's check.
+        // The user must pass the site's check in this tab.
+        humanCheckTabs[site] = tab.id;
         await chrome.tabs.update(tab.id, { active: true });
         await chrome.windows.update(windowId, { state: 'normal', focused: true });
         return { site, blocked: true, link: url };
@@ -63,45 +61,108 @@ async function lookupSite(site, address, windowId) {
   }
 }
 
-// Each lookup gets a number; one that is no longer the latest (new lead, or panel closed) saves nothing.
+// A new window per lookup flashed a black screen on Windows.
+let opening;
+const lookupWindow = () => (opening ||= findOrOpenWindow().finally(() => { opening = null; }));
+
+async function findOrOpenWindow() {
+  const { lookupWin } = await chrome.storage.session.get('lookupWin'); // the worker forgets variables when it sleeps
+  const win = lookupWin && await chrome.windows.get(lookupWin).catch(() => null);
+  if (win) {
+    if (win.state !== 'minimized') await chrome.windows.update(win.id, { state: 'minimized' });
+    return win.id;
+  }
+  const { id } = await chrome.windows.create({ url: 'about:blank', state: 'minimized', focused: false });
+  await chrome.windows.update(id, { state: 'minimized' }); // Chrome can ignore the state on create and open it visible
+  await chrome.storage.session.set({ lookupWin: id });
+  return id;
+}
+
 let current = 0;
+let running;
 
 async function startLookup(address, lead) {
-  const { auth } = await chrome.storage.local.get('auth');
-  if (!auth || Date.now() >= auth.exp) return;
+  if (!(await session())) return;
   const id = ++current;
-  const state = { address, lead, running: true, results: {} };
+  const state = (running = { address, lead, running: true, results: {} });
   const save = (s) => id === current && chrome.storage.local.set({ last: s });
   save(state);
-  let win;
+  let windowId;
   try {
-    win = await chrome.windows.create({ url: 'about:blank', state: 'minimized', focused: false });
-    const windowId = win.id;
+    windowId = await lookupWindow();
     await Promise.all(Object.keys(SITES).map(async (site) => {
       state.results[site] = await lookupSite(site, address, windowId);
       await save(state);
     }));
+  } catch (e) {
+    for (const site of Object.keys(SITES)) state.results[site] ||= { site, error: String(e.message || e), link: SITES[site].start(address) };
   } finally {
-    const waitingOnCheck = id === current && Object.values(state.results).some((r) => r.blocked);
-    if (win && !waitingOnCheck) chrome.windows.remove(win.id).catch(() => {});
-    save({ ...state, running: false });
+    state.running = false;
+    save(state);
+    if (windowId) closeIfIdle(windowId);
   }
 }
 
+async function closeIfIdle(windowId) {
+  const tabs = await chrome.tabs.query({ windowId }).catch(() => []);
+  if (tabs.length && tabs.every((t) => t.url === 'about:blank' || t.pendingUrl === 'about:blank')) chrome.windows.remove(windowId).catch(() => {});
+}
+
+// A stale lead on the panel would end up in the lead form.
+async function showLead({ type, address, ...lead }) {
+  const { last } = await chrome.storage.local.get('last');
+  const clear = (why) => {
+    current++;
+    return chrome.storage.local.set({ last: { address: '', running: false, results: {}, ...why } });
+  };
+  if (!(await session())) return clear({ lead, loggedOut: true });
+  if (address !== last?.address && !(await autoOn())) return clear({ autoOff: true });
+  if (!address) return clear({ lead });
+  if (address !== last?.address) return startLookup(address, lead);
+  const live = running?.address === address ? running : null; // `last` can be older than the lookup in progress
+  if (live) live.lead = lead;
+  return chrome.storage.local.set({ last: live || { ...last, lead } });
+}
+
 let leadTimer;
+let lastCheckedKey;
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'lookup') startLookup(msg.address);
   if (msg.type === 'leadAddress') {
-    // The short wait skips leads flicked past quickly.
     clearTimeout(leadTimer);
-    leadTimer = setTimeout(async () => {
-      const { last } = await chrome.storage.local.get('last'); // survives the worker going to sleep
-      if (msg.address !== last?.address) startLookup(msg.address, { owner: msg.owner, phone: msg.phone });
+    leadTimer = setTimeout(() => {
+      showLead(msg);
+      // ReadyMode fills in the campaign late: one call is logged once.
+      const key = JSON.stringify([msg.address, msg.owner, msg.phone]);
+      if (key !== lastCheckedKey) { lastCheckedKey = key; checkConnection(); }
     }, 700);
   }
 });
 
-// Panel is off everywhere; a click on the icon turns it on for that tab only.
+// Chrome can't tell cable from Wi-Fi; install.bat's Windows helper can.
+async function checkConnection() {
+  if (!(await session())) return;
+  let connection;
+  try { ({ connection } = await chrome.runtime.sendNativeMessage('com.propertylookup.connection', {})); }
+  catch { connection = 'No helper'; } // never let a missing helper read as cable
+  await checkSession({ conn: connection });
+}
+// Re-creating the alarm on every worker wake-up would reset its 5 minutes.
+chrome.alarms.get('connection').then((a) => a || chrome.alarms.create('connection', { periodInMinutes: 5 }));
+chrome.alarms.onAlarm.addListener(checkConnection);
+chrome.runtime.onStartup.addListener(checkConnection);
+chrome.storage.onChanged.addListener(({ auth }) => {
+  if (!auth?.newValue) return;
+  checkConnection();
+  if (!auth.oldValue) showOpenLead(); // ReadyMode never resends a lead that arrived while logged out
+});
+
+async function showOpenLead() {
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const lead = tab && await chrome.tabs.sendMessage(tab.id, { type: 'getLead' }).catch(() => null); // fails on any tab but ReadyMode
+  if (lead) showLead(lead);
+}
+
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
 chrome.sidePanel.setOptions({ enabled: false });
 chrome.action.onClicked.addListener((tab) => {
@@ -109,13 +170,9 @@ chrome.action.onClicked.addListener((tab) => {
   chrome.sidePanel.open({ tabId: tab.id }); // must run straight from the click, so no await before it
 });
 
-const isReadyMode = (url) => /^https:\/\/[^/]*\.readymode\.com\//.test(url || '');
-
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'panel') return;
-  chrome.tabs.query({ active: true, lastFocusedWindow: true }).then(async ([tab]) => {
-    const lead = tab && isReadyMode(tab.url) && await chrome.tabs.sendMessage(tab.id, { type: 'getLead' }).catch(() => null);
-    if (lead?.address) startLookup(lead.address, lead);
-  });
+  checkConnection();
+  showOpenLead();
   port.onDisconnect.addListener(() => { current++; chrome.storage.local.remove('last'); });
 });
